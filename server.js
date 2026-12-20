@@ -1,23 +1,34 @@
 import express from "express";
 import OpenAI from "openai";
 import dotenv from "dotenv";
+import session from "express-session";
+import SQLiteStoreFactory from "connect-sqlite3";
+import bcrypt from "bcryptjs";
+import multer from "multer";
+import sqlite3 from "sqlite3";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
 dotenv.config();
-const app=express();
+const app=express(),SQLiteStore=SQLiteStoreFactory(session);
+const db=new sqlite3.Database(process.env.DB_PATH||"./myai.sqlite");
+db.serialize(()=>{db.run("PRAGMA foreign_keys=ON");db.run("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL)");db.run("CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,user_id INTEGER NOT NULL,title TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP,FOREIGN KEY(user_id) REFERENCES users(id))");db.run("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP,FOREIGN KEY(conversation_id) REFERENCES conversations(id))")});
+const run=(s,p=[])=>new Promise((ok,no)=>db.run(s,p,function(e){e?no(e):ok(this)}));
+const get=(s,p=[])=>new Promise((ok,no)=>db.get(s,p,(e,r)=>e?no(e):ok(r)));
+const all=(s,p=[])=>new Promise((ok,no)=>db.all(s,p,(e,r)=>e?no(e):ok(r)));
 app.use(express.json({limit:"1mb"}));
+app.use(session({store:new SQLiteStore({db:"sessions.sqlite",dir:"."}),secret:process.env.SESSION_SECRET||"change-this-secret-before-deploying",resave:false,saveUninitialized:false,cookie:{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",maxAge:7*86400000}}));
 app.use(express.static("public"));
-app.post("/api/chat",async(req,res)=>{
- try{
-  const message=String(req.body?.message||"").trim();
-  if(!message)return res.status(400).json({error:"اكتب رسالة أولاً."});
-  if(!process.env.OPENAI_API_KEY)return res.status(503).json({error:"لم يتم إعداد مفتاح API على الخادم."});
-  const client=new OpenAI({apiKey:process.env.OPENAI_API_KEY});
-  const response=await client.responses.create({
-   model:process.env.OPENAI_MODEL||"gpt-4o",
-   instructions:"أنت My AI، مساعد ذكي مفيد وواضح. أجب باللغة العربية ما لم يطلب المستخدم لغة أخرى.",
-   input:message
-  });
-  res.json({reply:response.output_text||"لم أتمكن من إنشاء رد."});
- }catch(error){console.error(error);res.status(500).json({error:"تعذر إكمال الطلب حالياً."});}
-});
-const port=process.env.PORT||3000;
-app.listen(port,()=>console.log("My AI running on port "+port));
+const upload=multer({dest:"uploads/",limits:{fileSize:10*1024*1024,files:5},fileFilter:(req,f,cb)=>{const ok=/^image\/(png|jpeg|webp|gif)$/.test(f.mimetype)||["text/plain","text/markdown"].includes(f.mimetype);cb(ok?null:new Error("نوع الملف غير مدعوم. استخدم صورة أو TXT أو MD."),ok)}});
+const auth=(req,res,next)=>req.session.userId?next():res.status(401).json({error:"يرجى تسجيل الدخول أولاً."});
+app.post("/api/register",async(req,res)=>{try{const email=String(req.body.email||"").trim().toLowerCase(),password=String(req.body.password||"");if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||password.length<8)return res.status(400).json({error:"تحقق من البريد واجعل كلمة المرور 8 أحرف على الأقل."});const hash=await bcrypt.hash(password,12),u=await run("INSERT INTO users(email,password_hash) VALUES(?,?)",[email,hash]);req.session.userId=u.lastID;res.json({ok:true})}catch{res.status(400).json({error:"البريد مستخدم بالفعل أو البيانات غير صالحة."})}});
+app.post("/api/login",async(req,res)=>{const email=String(req.body.email||"").trim().toLowerCase(),u=await get("SELECT * FROM users WHERE email=?",[email]);if(!u||!await bcrypt.compare(String(req.body.password||""),u.password_hash))return res.status(401).json({error:"البريد أو كلمة المرور غير صحيحة."});req.session.userId=u.id;res.json({ok:true})});
+app.post("/api/logout",(req,res)=>req.session.destroy(()=>res.json({ok:true})));
+app.get("/api/me",auth,async(req,res)=>res.json({user:await get("SELECT email FROM users WHERE id=?",[req.session.userId])}));
+app.get("/api/conversations",auth,async(req,res)=>res.json({conversations:await all("SELECT id,title,created_at FROM conversations WHERE user_id=? ORDER BY created_at DESC",[req.session.userId])}));
+app.get("/api/conversations/:id",auth,async(req,res)=>{const c=await get("SELECT id FROM conversations WHERE id=? AND user_id=?",[req.params.id,req.session.userId]);if(!c)return res.status(404).json({error:"المحادثة غير موجودة."});res.json({messages:await all("SELECT role,content,created_at FROM messages WHERE conversation_id=? ORDER BY id",[c.id])})});
+app.post("/api/chat",auth,upload.array("files",5),async(req,res)=>{const paths=(req.files||[]).map(f=>f.path);try{const message=String(req.body.message||"").trim();let cid=String(req.body.conversationId||"");if(!message&&!paths.length)return res.status(400).json({error:"اكتب رسالة أو أرفق ملفاً."});if(!process.env.OPENAI_API_KEY)return res.status(503).json({error:"لم يتم إعداد OPENAI_API_KEY على الخادم."});if(cid){if(!await get("SELECT id FROM conversations WHERE id=? AND user_id=?",[cid,req.session.userId]))return res.status(404).json({error:"المحادثة غير موجودة."})}else{cid=crypto.randomUUID();await run("INSERT INTO conversations(id,user_id,title) VALUES(?,?,?)",[cid,req.session.userId,(message||"محادثة مع مرفق").slice(0,70)])}
+const content=[];if(message)content.push({type:"input_text",text:message});for(const f of req.files||[]){if(f.mimetype.startsWith("image/")){const b=fs.readFileSync(f.path).toString("base64");content.push({type:"input_image",image_url:"data:"+f.mimetype+";base64,"+b})}else{content.push({type:"input_text",text:"محتوى الملف "+f.originalname+":\n"+fs.readFileSync(f.path,"utf8").slice(0,25000)})}}
+const prior=await all("SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 12",[cid]);const history=prior.reverse().map(m=>({role:m.role,content:m.content}));const client=new OpenAI({apiKey:process.env.OPENAI_API_KEY});const response=await client.responses.create({model:process.env.OPENAI_MODEL||"gpt-4o",instructions:"أنت My AI، مساعد ذكي مفيد وواضح. أجب باللغة العربية ما لم يطلب المستخدم لغة أخرى.",input:[...history,{role:"user",content:content.length?content:[{type:"input_text",text:message}]}]});const reply=response.output_text||"لم أتمكن من إنشاء رد.";await run("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)",[cid,"user",message||"راجع المرفقات."]);await run("INSERT INTO messages(conversation_id,role,content) VALUES(?,?,?)",[cid,"assistant",reply]);res.json({conversationId:cid,reply})}catch(e){console.error(e);res.status(500).json({error:"تعذر إكمال الطلب حالياً."})}finally{for(const p of paths)try{fs.unlinkSync(p)}catch{}}});
+app.use((err,req,res,next)=>res.status(400).json({error:err.message||"تعذر رفع الملف."}));
+const port=process.env.PORT||3000;app.listen(port,()=>console.log("My AI running on port "+port));
