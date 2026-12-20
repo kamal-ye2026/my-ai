@@ -1,9 +1,6 @@
 name: Deploy My AI to DigitalOcean App Platform
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
